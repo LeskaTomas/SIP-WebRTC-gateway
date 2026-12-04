@@ -1,0 +1,17 @@
+services:
+  asterisk:
+    build: ./asterisk
+    hostname: asterisk
+    environment:
+      HOST_IP: ${HOST_IP:?nastavte HOST_IP v souboru .env}
+      SIP_PASSWORD: ${SIP_PASSWORD:?nastavte SIP_PASSWORD v souboru .env}
+    ports:
+      - "5060:5060/udp"
+      - "127.0.0.1:8088:8088"
+      - "10000-10100:10000-10100/udp"
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./web:/usr/share/nginx/html:ro

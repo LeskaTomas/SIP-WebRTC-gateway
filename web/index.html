@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="cs">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebRTC klient</title>
+<body style="font-family:sans-serif;max-width:640px;margin:2em auto;padding:0 16px">
+<h1>WebRTC klient (6001)</h1>
+<p>Heslo: <input id="pass" type="password"> <button id="reg">Registrovat</button></p>
+<p>Volat: <input id="target" value="600" size="6">
+<button id="call">Volat</button> <button id="answer">Přijmout</button> <button id="hang">Zavěsit</button></p>
+<audio id="remote" autoplay></audio>
+<pre id="log"></pre>
+<script src="jssip.min.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const log = m => $('log').textContent += new Date().toLocaleTimeString() + '  ' + m + '\n';
+let JsSIP, ua, session;
+try {
+  JsSIP = window.JsSIP; JsSIP.debug.enable("JsSIP:*");
+  log('JsSIP načten');
+} catch (e) { log('Nelze načíst JsSIP: ' + e.message); }
+
+function attach(pc) {
+  pc.addEventListener('track', e => { $('remote').srcObject = e.streams[0] || new MediaStream([e.track]); });
+  pc.addEventListener('iceconnectionstatechange', () => log('ICE: ' + pc.iceConnectionState));
+}
+
+$('reg').onclick = () => {
+  if (ua) ua.stop();
+  ua = new JsSIP.UA({
+    sockets: [new JsSIP.WebSocketInterface('ws://localhost:8088/ws')],
+    uri: 'sip:6001@localhost',
+    password: $('pass').value
+  });
+  ua.on('registered', () => log('Registrováno'));
+  ua.on('registrationFailed', e => log('Registrace selhala: ' + e.cause));
+  ua.on('disconnected', () => log('WebSocket odpojen'));
+  ua.on('newRTCSession', ({ originator, session: s }) => {
+    if (session && !session.isEnded()) return s.terminate();
+    session = s;
+    s.on('accepted', () => log('Hovor spojen'));
+    s.on('ended', e => log('Hovor ukončen: ' + e.cause));
+    s.on('failed', e => log('Hovor selhal: ' + e.cause));
+    if (s.connection) attach(s.connection);
+    else s.on('peerconnection', e => attach(e.peerconnection));
+    if (originator === 'remote') log('Příchozí hovor');
+  });
+  ua.start();
+};
+const opts = { mediaConstraints: { audio: true, video: false }, pcConfig: { iceServers: [] } };
+$('call').onclick = () => {
+  if (!ua || !ua.isRegistered()) return log('Nejdřív se zaregistrujte');
+  ua.call('sip:' + $('target').value + '@localhost', opts);
+};
+$('answer').onclick = () => session && session.answer(opts);
+$('hang').onclick = () => session && !session.isEnded() && session.terminate();
+</script>
+</body>
+</html>
