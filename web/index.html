@@ -1,4 +1,4 @@
-<!doctype html>
+  GNU nano 8.7.1                                                                                                                                                                                                                 index.html                                                                                                                                                                                                                           
 <html lang="cs">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -6,6 +6,12 @@
 <body style="font-family:sans-serif;max-width:640px;margin:2em auto;padding:0 16px">
 <h1>WebRTC klient (6001)</h1>
 <p>Heslo: <input id="pass" type="password"> <button id="reg">Registrovat</button></p>
+<p>Kodek: <select id="codec">
+<option value="opus">Opus</option>
+<option value="PCMU">G.711 µ-law (PCMU)</option>
+<option value="PCMA">G.711 A-law (PCMA)</option>
+</select> <button id="csv">Stáhnout měření (CSV)</button></p>
+<p id="stats">Zatím žádné měření.</p>
 <p>Volat: <input id="target" value="600" size="6">
 <button id="call">Volat</button> <button id="answer">Přijmout</button> <button id="hang">Zavěsit</button></p>
 <audio id="remote" autoplay></audio>
@@ -25,6 +31,67 @@ function attach(pc) {
   pc.addEventListener('iceconnectionstatechange', () => log('ICE: ' + pc.iceConnectionState));
 }
 
+// ponechá v audio části SDP jen zvolený kodek (a DTMF)
+function onlyCodec(sdp, codec) {
+  return sdp.split(/(?=^m=)/m).map(part => {
+    if (!part.startsWith('m=audio')) return part;
+    const maps = [...part.matchAll(/^a=rtpmap:(\d+) ([^\/\r\n]+)/gm)];
+    const wanted = maps.filter(m => m[2].toLowerCase() === codec.toLowerCase()).map(m => m[1]);
+    if (!wanted.length) { log('POZOR: v SDP chybí kodek ' + codec); return part; }
+    const keep = new Set([...wanted, ...maps.filter(m => m[2] === 'telephone-event').map(m => m[1])]);
+    return part
+      .replace(/^(m=audio \d+ \S+)[^\r\n]*/, (_, head) => head + ' ' + [...keep].join(' '))
+      .replace(/^a=(?:rtpmap|fmtp|rtcp-fb):(\d+)[^\r\n]*\r?\n/gm, (line, pt) => keep.has(pt) ? line : '');
+  }).join('');
+}
+
+const browserName = navigator.userAgent.includes('Firefox/') ? 'Firefox'
+  : navigator.userAgent.includes('Edg/') ? 'Edge'
+  : navigator.userAgent.includes('Chrome/') ? 'Chrome' : 'jiny';
+const columns = ['cas','prohlizec','volba','cil','kodek_tx','pt_tx','kodek_rx','pt_rx',
+  'kbps_tx','kbps_rx','paketu_tx','paketu_rx','ztraceno_rx','jitter_ms','rtt_ms'];
+let rows = [];
+
+function measure(pc, choice, peer) {
+  let last;
+  const timer = setInterval(async () => {
+    if (pc.connectionState === 'closed') return clearInterval(timer);
+    const report = await pc.getStats();
+    let out, inb, remote;
+    report.forEach(r => {
+      if ((r.kind || r.mediaType) !== 'audio') return;
+      if (r.type === 'outbound-rtp') out = r;
+      if (r.type === 'inbound-rtp') inb = r;
+      if (r.type === 'remote-inbound-rtp') remote = r;
+    });
+    if (!out || !inb) return;
+    const now = { t: performance.now(), tx: out.bytesSent, rx: inb.bytesReceived };
+    if (last) {
+      const kbps = (a, b) => ((a - b) * 8 / (now.t - last.t)).toFixed(1);
+      const c = r => report.get(r.codecId) || {};
+      const row = [new Date().toISOString(), browserName, choice, peer,
+        c(out).mimeType, c(out).payloadType, c(inb).mimeType, c(inb).payloadType,
+        kbps(now.tx, last.tx), kbps(now.rx, last.rx), out.packetsSent, inb.packetsReceived,
+        inb.packetsLost, ((inb.jitter || 0) * 1000).toFixed(1),
+        remote && remote.roundTripTime != null ? (remote.roundTripTime * 1000).toFixed(1) : ''];
+      rows.push(row);
+      $('stats').textContent = `${browserName} | TX ${row[4]} (PT ${row[5]}) ${row[8]} kbit/s | ` +
+        `RX ${row[6]} (PT ${row[7]}) ${row[9]} kbit/s | ztráty ${row[12]} | jitter ${row[13]} ms`;
+    }
+    last = now;
+  }, 1000);
+  return timer;
+}
+
+$('csv').onclick = () => {
+  if (!rows.length) return log('Žádná data, nejdřív uskutečněte hovor');
+  const text = [columns, ...rows].map(r => r.join(';')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }));
+  a.download = `mereni-${browserName}-${rows[0][2]}-${Date.now()}.csv`;
+  a.click();
+};
+
 $('reg').onclick = () => {
   if (ua) ua.stop();
   ua = new JsSIP.UA({
@@ -38,9 +105,14 @@ $('reg').onclick = () => {
   ua.on('newRTCSession', ({ originator, session: s }) => {
     if (session && !session.isEnded()) return s.terminate();
     session = s;
-    s.on('accepted', () => log('Hovor spojen'));
-    s.on('ended', e => log('Hovor ukončen: ' + e.cause));
-    s.on('failed', e => log('Hovor selhal: ' + e.cause));
+    const choice = $('codec').value;
+    const peer = s.remote_identity.uri.user;
+    let timer;
+    rows = [];
+    s.on('sdp', e => { e.sdp = onlyCodec(e.sdp, choice); });
+    s.on('accepted', () => { log('Hovor spojen, volba kodeku: ' + choice); timer = measure(s.connection, choice, peer); });
+    s.on('ended', e => { clearInterval(timer); log('Hovor ukončen: ' + e.cause); });
+    s.on('failed', e => { clearInterval(timer); log('Hovor selhal: ' + e.cause); });
     if (s.connection) attach(s.connection);
     else s.on('peerconnection', e => attach(e.peerconnection));
     if (originator === 'remote') log('Příchozí hovor');
